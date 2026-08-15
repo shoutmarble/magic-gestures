@@ -13,7 +13,7 @@ pub enum DetailAction {
 pub fn show(ui: &mut egui::Ui, entry: &Entry, state: &DetailState) -> Option<DetailAction> {
     let mut action = None;
 
-    if ui.add_sized([ui.available_width(), 40.0], egui::Button::new("← Back")).clicked() {
+    if ui.add_sized([ui.available_width(), 40.0], egui::Button::new("< Back")).clicked() {
         action = Some(DetailAction::Home);
     }
     ui.label(format!("{} — replay", entry.name));

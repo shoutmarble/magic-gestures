@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use eframe::egui::{self, Align2, Color32, Pos2, Rect, Sense, Shape, Stroke as EStroke, Vec2};
+use eframe::egui::{self, Color32, Pos2, Rect, Sense, Shape, Stroke as EStroke, Vec2};
 
 use crate::app::RecordState;
 use crate::stroke;
@@ -92,11 +92,22 @@ pub fn show(ui: &mut egui::Ui, state: &mut RecordState, status: &mut String) -> 
     // --- recording indicator ---
     if state.recorder.is_some() {
         let secs = state.rec_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-        painter.text(
-            Pos2::new(canvas.center().x, canvas.top() + 20.0),
-            Align2::CENTER_CENTER,
-            format!("● recording magic word… {secs}s"),
+        // egui's bundled fonts lack U+25CF (●) and U+2026-adjacent glyphs on
+        // device — draw the dot and keep the text plain ASCII.
+        let galley = painter.layout_no_wrap(
+            format!("recording magic word... {secs}s"),
             egui::FontId::proportional(18.0),
+            Color32::RED,
+        );
+        let dot_r = 6.0;
+        let gap = 10.0;
+        let total_w = dot_r * 2.0 + gap + galley.size().x;
+        let cy = canvas.top() + 20.0;
+        let left = canvas.center().x - total_w / 2.0;
+        painter.circle_filled(Pos2::new(left + dot_r, cy), dot_r, Color32::RED);
+        painter.galley(
+            Pos2::new(left + dot_r * 2.0 + gap, cy - galley.size().y / 2.0),
+            galley,
             Color32::RED,
         );
         ui.ctx().request_repaint();
@@ -112,8 +123,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut RecordState, status: &mut String) -> 
 
     let white = floating_button(ui, state, BTN_WHITE, Color32::WHITE, BtnIcon::Dot, state.recorder.is_some());
 
-    // A hold that turns into a drag: stop the recorder and DISCARD the partial
-    // clip (leave the previously saved audio untouched).
+    // A hold that turns into a real drag (actual displacement): stop the
+    // recorder and DISCARD the partial clip (leave the previously saved audio
+    // untouched). Checked before the release-save below; after a discard the
+    // recorder is None, so a subsequent drag-end can never save.
     if white.dragging && state.recorder.is_some() {
         if let Some(r) = state.recorder.take() {
             let _ = r.stop();
@@ -121,8 +134,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut RecordState, status: &mut String) -> 
         state.rec_started = None;
     }
 
-    // Permission check / mic start only on the rising edge of a hold (not every frame).
-    if white.held && !state.white_attempted {
+    // Permission check / mic start only on the RISING edge of a press — the
+    // button's own down state is reliable here. (It goes false after
+    // max_click_duration = 0.8 s even for a stationary hold, so it must NOT
+    // gate the release edge below.)
+    if white.held && !state.white_attempted && state.recorder.is_none() {
         state.white_attempted = true;
         match crate::platform::ensure_record_permission() {
             Ok(true) => match crate::audio::Recorder::start() {
@@ -139,7 +155,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut RecordState, status: &mut String) -> 
     }
     if !white.held && !white.dragging {
         state.white_attempted = false;
-        // Release after a hold: stop and keep the clip.
+    }
+
+    // Release edge: GLOBAL pointer state. A stationary hold keeps
+    // primary_down true for its whole duration (unlike the per-button down
+    // state), so recording now survives past 0.8 s and stops + saves only on
+    // actual release.
+    if state.recorder.is_some() && !ui.ctx().input(|i| i.pointer.primary_down()) {
         if let Some(r) = state.recorder.take() {
             state.audio = Some(r.stop());
             state.rec_started = None;
@@ -194,10 +216,18 @@ fn floating_button(
             if resp.drag_started() {
                 state.buttons[idx].drag_from = Some(start_pos);
             }
+            // egui 0.36: drag_delta() is PER-FRAME; total_drag_delta() is
+            // cumulative since drag start (Option, Some only while dragged).
+            let total_delta = resp.total_drag_delta();
+            // egui also "decides" a stationary hold is a drag once it exceeds
+            // max_click_duration (0.8 s) — only treat it as a real drag when
+            // the pointer actually left the click area.
+            let move_thresh = ui.ctx().options(|o| o.input_options.max_click_dist);
+            let really_dragging = total_delta.is_some_and(|d| d.length() > move_thresh);
             if resp.dragged() {
-                outcome.dragging = true;
-                if let Some(from) = state.buttons[idx].drag_from {
-                    state.buttons[idx].pos = from + resp.drag_delta();
+                outcome.dragging = really_dragging;
+                if let (Some(from), Some(delta)) = (state.buttons[idx].drag_from, total_delta) {
+                    state.buttons[idx].pos = from + delta;
                 }
             } else {
                 state.buttons[idx].drag_from = None;
